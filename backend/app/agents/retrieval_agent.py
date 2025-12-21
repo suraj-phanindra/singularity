@@ -2,6 +2,7 @@ import numpy as np
 from typing import List, Dict
 from anthropic import Anthropic
 import voyageai
+from app.agents.injection_agent import ContextInjectionAgent
 
 
 class ContextRetrievalAgent:
@@ -10,6 +11,7 @@ class ContextRetrievalAgent:
     def __init__(self, anthropic_api_key: str, voyage_api_key: str):
         self.anthropic_client = Anthropic(api_key=anthropic_api_key)
         self.voyage_client = voyageai.Client(api_key=voyage_api_key)
+        self.injection_agent = ContextInjectionAgent(anthropic_api_key=anthropic_api_key)
         self.facts_cache = []  # In-memory cache for MVP
         self.embeddings_cache = []  # Cached embeddings
 
@@ -95,9 +97,23 @@ class ContextRetrievalAgent:
         self,
         query: str,
         platform: str,
-        limit: int = 5
+        limit: int = 5,
+        use_agent: bool = True
     ) -> List[str]:
-        """Retrieve semantically relevant context"""
+        """
+        Retrieve relevant context using two-stage approach:
+        1. Semantic search to get candidates
+        2. Agent-based evaluation to select truly relevant facts
+
+        Args:
+            query: User's current query/message
+            platform: Platform where query is from
+            limit: Maximum number of facts to return
+            use_agent: If True, use injection agent; if False, use similarity threshold only
+
+        Returns:
+            List of relevant fact texts to inject
+        """
 
         if not self.facts_cache:
             print("[Retrieval] No facts in cache")
@@ -105,11 +121,12 @@ class ContextRetrievalAgent:
 
         print(f"[Retrieval] Query: '{query}' from platform: {platform}")
         print(f"[Retrieval] Total facts in cache: {len(self.facts_cache)}")
+        print(f"[Retrieval] Agent-based injection: {use_agent}")
 
         # Get query embedding
         query_embedding = self._get_embedding(query)
 
-        # Calculate similarities
+        # Stage 1: Calculate semantic similarities
         similarities = []
         for i, fact in enumerate(self.facts_cache):
             # Skip facts from the same platform
@@ -127,19 +144,43 @@ class ContextRetrievalAgent:
                 'similarity': similarity
             })
 
-        # Sort by similarity and take top results
+        # Sort by similarity
         similarities.sort(key=lambda x: x['similarity'], reverse=True)
-        top_results = similarities[:limit]
 
-        # Filter by minimum similarity threshold
-        context = []
-        for result in top_results:
-            if result['similarity'] > 0.51:  # Threshold for relevance
-                print(f"[Retrieval] Including: '{result['fact']['text']}' (similarity: {result['similarity']:.4f})")
-                context.append(result['fact']['text'])
+        if use_agent:
+            # Stage 2: Use injection agent to intelligently select relevant facts
+            # Get more candidates for the agent to evaluate (top 10-15)
+            candidate_count = min(15, len(similarities))
+            # Lower threshold for candidates - let the agent decide what's relevant
+            candidates = [s for s in similarities[:candidate_count] if s['similarity'] > 0.3]
 
-        print(f"[Retrieval] Returning {len(context)} context items")
-        return context
+            if not candidates:
+                print("[Retrieval] No candidates above minimum threshold (0.3)")
+                return []
+
+            print(f"[Retrieval] Passing {len(candidates)} candidates to injection agent")
+
+            # Use injection agent to select relevant facts
+            context = await self.injection_agent.select_relevant_context(
+                query=query,
+                candidates=candidates,
+                platform=platform
+            )
+
+            print(f"[Retrieval] Agent selected {len(context)} facts to inject")
+            return context[:limit]  # Respect the limit
+
+        else:
+            # Fallback: Traditional similarity threshold approach
+            top_results = similarities[:limit]
+            context = []
+            for result in top_results:
+                if result['similarity'] > 0.51:  # Threshold for relevance
+                    print(f"[Retrieval] Including: '{result['fact']['text']}' (similarity: {result['similarity']:.4f})")
+                    context.append(result['fact']['text'])
+
+            print(f"[Retrieval] Returning {len(context)} context items (threshold-based)")
+            return context
 
     async def understand_query(self, query: str) -> Dict:
         """Use Claude to extract intent and entities from query"""
