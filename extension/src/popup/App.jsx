@@ -1,26 +1,119 @@
 import React, { useState, useEffect } from 'react';
 
 function App() {
+  // Auth state
+  const [authState, setAuthState] = useState('loading'); // 'loading', 'login', 'signup', 'authenticated'
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
+  const [userEmail, setUserEmail] = useState('');
+
+  // Main state
   const [isEnabled, setIsEnabled] = useState(true);
   const [backendStatus, setBackendStatus] = useState('checking');
   const [contextCount, setContextCount] = useState(0);
   const [recentFacts, setRecentFacts] = useState([]);
 
   useEffect(() => {
-    // Check backend connection
-    checkBackendStatus();
-
-    // Load context count from storage
-    loadContextData();
-
-    // Load enabled state from storage
-    loadEnabledState();
+    // Check auth status first
+    checkAuthStatus();
   }, []);
+
+  const checkAuthStatus = async () => {
+    try {
+      const response = await chrome.runtime.sendMessage({ action: 'getAuthStatus' });
+      if (response.authenticated) {
+        setAuthState('authenticated');
+        setUserEmail(response.email);
+        // Load main app data
+        checkBackendStatus();
+        loadContextData();
+        loadEnabledState();
+      } else {
+        setAuthState('login');
+      }
+    } catch (error) {
+      console.error('Failed to check auth status:', error);
+      setAuthState('login');
+    }
+  };
+
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthLoading(true);
+
+    try {
+      const response = await chrome.runtime.sendMessage({
+        action: 'login',
+        email,
+        password
+      });
+
+      if (response.success) {
+        setUserEmail(response.email);
+        setAuthState('authenticated');
+        checkBackendStatus();
+        loadContextData();
+        loadEnabledState();
+      } else {
+        setAuthError(response.error || 'Login failed');
+      }
+    } catch (error) {
+      setAuthError('Connection failed');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignup = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthLoading(true);
+
+    try {
+      const response = await chrome.runtime.sendMessage({
+        action: 'signup',
+        email,
+        password,
+        inviteCode
+      });
+
+      if (response.success) {
+        if (response.requiresVerification) {
+          setAuthError('Check your email to verify your account, then log in.');
+          setAuthState('login');
+        } else {
+          setUserEmail(email);
+          setAuthState('authenticated');
+          checkBackendStatus();
+          loadContextData();
+          loadEnabledState();
+        }
+      } else {
+        setAuthError(response.error || 'Signup failed');
+      }
+    } catch (error) {
+      setAuthError('Connection failed');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await chrome.runtime.sendMessage({ action: 'logout' });
+    setAuthState('login');
+    setUserEmail('');
+    setEmail('');
+    setPassword('');
+    setInviteCode('');
+  };
 
   const loadEnabledState = async () => {
     try {
       const result = await chrome.storage.local.get(['enabled']);
-      // Default to true if not set
       setIsEnabled(result.enabled !== false);
     } catch (error) {
       console.error('Failed to load enabled state:', error);
@@ -29,11 +122,9 @@ function App() {
 
   const checkBackendStatus = async () => {
     try {
-      const response = await fetch('http://localhost:8000/health');
-      if (response.ok) {
+      const response = await chrome.runtime.sendMessage({ action: 'getContextStats' });
+      if (response) {
         setBackendStatus('connected');
-      } else {
-        setBackendStatus('error');
       }
     } catch (error) {
       setBackendStatus('disconnected');
@@ -42,7 +133,6 @@ function App() {
 
   const loadContextData = async () => {
     try {
-      // Request context data from background script
       const response = await chrome.runtime.sendMessage({
         action: 'getContextStats'
       });
@@ -59,11 +149,7 @@ function App() {
   const toggleEnabled = async () => {
     const newState = !isEnabled;
     setIsEnabled(newState);
-
-    // Save to storage
     await chrome.storage.local.set({ enabled: newState });
-
-    // Notify background script
     await chrome.runtime.sendMessage({
       action: 'toggleExtension',
       enabled: newState
@@ -86,7 +172,6 @@ function App() {
       });
 
       if (response.success) {
-        // Reload context data
         await loadContextData();
       }
     }
@@ -101,10 +186,136 @@ function App() {
     }
   };
 
+  // Loading screen
+  if (authState === 'loading') {
+    return (
+      <div className="app auth-screen">
+        <div className="auth-container">
+          <h1 className="auth-title">Singularity</h1>
+          <p className="auth-subtitle">Loading...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Login screen
+  if (authState === 'login') {
+    return (
+      <div className="app auth-screen">
+        <div className="auth-container">
+          <h1 className="auth-title">Singularity</h1>
+          <p className="auth-subtitle">Your context across all AI platforms</p>
+
+          <form onSubmit={handleLogin} className="auth-form">
+            <input
+              type="email"
+              placeholder="Email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="auth-input"
+              required
+            />
+            <input
+              type="password"
+              placeholder="Password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="auth-input"
+              required
+            />
+            {authError && <p className="auth-error">{authError}</p>}
+            <button
+              type="submit"
+              className="btn btn-primary auth-btn"
+              disabled={authLoading}
+            >
+              {authLoading ? 'Logging in...' : 'Log In'}
+            </button>
+          </form>
+
+          <div className="auth-switch">
+            <span>Have an invite code? </span>
+            <button
+              onClick={() => { setAuthState('signup'); setAuthError(''); }}
+              className="auth-link"
+            >
+              Sign Up
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Signup screen
+  if (authState === 'signup') {
+    return (
+      <div className="app auth-screen">
+        <div className="auth-container">
+          <h1 className="auth-title">Join Singularity</h1>
+          <p className="auth-subtitle">Invite-only access</p>
+
+          <form onSubmit={handleSignup} className="auth-form">
+            <input
+              type="text"
+              placeholder="Invite Code"
+              value={inviteCode}
+              onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
+              className="auth-input invite-code-input"
+              required
+            />
+            <input
+              type="email"
+              placeholder="Email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="auth-input"
+              required
+            />
+            <input
+              type="password"
+              placeholder="Password (min 6 characters)"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="auth-input"
+              minLength={6}
+              required
+            />
+            {authError && <p className="auth-error">{authError}</p>}
+            <button
+              type="submit"
+              className="btn btn-primary auth-btn"
+              disabled={authLoading}
+            >
+              {authLoading ? 'Creating account...' : 'Sign Up'}
+            </button>
+          </form>
+
+          <div className="auth-switch">
+            <span>Already have an account? </span>
+            <button
+              onClick={() => { setAuthState('login'); setAuthError(''); }}
+              className="auth-link"
+            >
+              Log In
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Main authenticated app
   return (
     <div className="app">
       <header className="header">
-        <h1>Singularity</h1>
+        <div className="header-top">
+          <h1>Singularity</h1>
+          <button onClick={handleLogout} className="logout-btn">Log out</button>
+        </div>
+        <div className="user-info">
+          <span className="user-email">{userEmail}</span>
+        </div>
         <div className="status-indicator">
           <div
             className="status-dot"
@@ -170,9 +381,9 @@ function App() {
       <div className="actions">
         <button
           className="btn btn-secondary"
-          onClick={checkBackendStatus}
+          onClick={() => { checkBackendStatus(); loadContextData(); }}
         >
-          Refresh Status
+          Refresh
         </button>
         <button
           className="btn btn-danger"

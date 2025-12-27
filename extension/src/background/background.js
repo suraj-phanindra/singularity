@@ -9,7 +9,15 @@ import {
   clearAllData
 } from '../utils/storage.js';
 
-const BACKEND_URL = 'http://localhost:8000';
+import {
+  getAuthData,
+  setAuthData,
+  clearAuthData,
+  getAccessToken,
+  isAuthenticated
+} from '../utils/auth.js';
+
+import { getBackendUrl } from '../utils/config.js';
 
 console.log('[Singularity] Background service worker initialized');
 
@@ -35,6 +43,23 @@ async function handleMessage(message, sender) {
   const { action } = message;
 
   switch (action) {
+    // Auth actions
+    case 'login':
+      return await handleLogin(message.email, message.password);
+
+    case 'signup':
+      return await handleSignup(message.email, message.password, message.inviteCode);
+
+    case 'logout':
+      return await handleLogout();
+
+    case 'getAuthStatus':
+      return await handleGetAuthStatus();
+
+    case 'validateInviteCode':
+      return await handleValidateInviteCode(message.code);
+
+    // Context actions (require auth)
     case 'extractContext':
       return await handleExtractContext(message.message);
 
@@ -58,28 +83,181 @@ async function handleMessage(message, sender) {
   }
 }
 
+// ===================
+// Auth Handlers
+// ===================
+
+async function handleLogin(email, password) {
+  try {
+    const backendUrl = await getBackendUrl();
+    const response = await fetch(`${backendUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      return { success: false, error: data.detail || 'Login failed' };
+    }
+
+    if (data.success && data.access_token) {
+      await setAuthData({
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token,
+        userId: data.user_id,
+        email: data.email
+      });
+
+      return { success: true, email: data.email };
+    }
+
+    return { success: false, error: 'Login failed' };
+  } catch (error) {
+    console.error('[Singularity] Login error:', error);
+    return { success: false, error: 'Connection failed. Is the server running?' };
+  }
+}
+
+async function handleSignup(email, password, inviteCode) {
+  try {
+    const backendUrl = await getBackendUrl();
+    const response = await fetch(`${backendUrl}/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email,
+        password,
+        invite_code: inviteCode
+      })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      return { success: false, error: data.detail || 'Signup failed' };
+    }
+
+    if (data.success) {
+      // If we got tokens back, store them (Supabase might require email verification)
+      if (data.access_token) {
+        await setAuthData({
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token,
+          userId: data.user_id,
+          email: data.email
+        });
+      }
+
+      return {
+        success: true,
+        message: data.message,
+        requiresVerification: !data.access_token
+      };
+    }
+
+    return { success: false, error: 'Signup failed' };
+  } catch (error) {
+    console.error('[Singularity] Signup error:', error);
+    return { success: false, error: 'Connection failed. Is the server running?' };
+  }
+}
+
+async function handleLogout() {
+  await clearAuthData();
+  console.log('[Singularity] User logged out');
+  return { success: true };
+}
+
+async function handleGetAuthStatus() {
+  const auth = await getAuthData();
+
+  if (!auth) {
+    return { authenticated: false };
+  }
+
+  return {
+    authenticated: true,
+    email: auth.email,
+    userId: auth.userId
+  };
+}
+
+async function handleValidateInviteCode(code) {
+  try {
+    const backendUrl = await getBackendUrl();
+    const response = await fetch(`${backendUrl}/auth/validate-invite/${code}`);
+
+    if (!response.ok) {
+      return { valid: false };
+    }
+
+    const data = await response.json();
+    return { valid: data.valid };
+  } catch (error) {
+    console.error('[Singularity] Invite validation error:', error);
+    return { valid: false, error: 'Connection failed' };
+  }
+}
+
+// ===================
+// Context Handlers (with auth)
+// ===================
+
+async function makeAuthenticatedRequest(url, options = {}) {
+  const token = await getAccessToken();
+
+  if (!token) {
+    throw new Error('Not authenticated');
+  }
+
+  const headers = {
+    ...options.headers,
+    'Authorization': `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+
+  return fetch(url, { ...options, headers });
+}
+
 // Extract context from a conversation message
 async function handleExtractContext(message) {
   try {
-    // Store the raw conversation message
+    // Store the raw conversation message locally
     await storeConversation(message);
 
+    // Check if authenticated
+    const authenticated = await isAuthenticated();
+    if (!authenticated) {
+      // Fall back to simple extraction if not logged in
+      console.log('[Singularity] Not authenticated, using fallback extraction');
+      const simpleFacts = simpleKeywordExtraction(message);
+      for (const fact of simpleFacts) {
+        await storeFact(fact);
+      }
+      return { success: true, factsExtracted: simpleFacts.length, fallback: true, needsAuth: true };
+    }
+
     // Send to backend for AI-powered context extraction
-    const response = await fetch(`${BACKEND_URL}/api/extract`, {
+    const backendUrl = await getBackendUrl();
+    const response = await makeAuthenticatedRequest(`${backendUrl}/api/extract`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
       body: JSON.stringify({ message })
     });
 
     if (!response.ok) {
+      if (response.status === 401) {
+        // Token expired or invalid
+        await clearAuthData();
+        return { success: false, error: 'Session expired. Please log in again.', needsAuth: true };
+      }
       throw new Error('Backend extraction failed');
     }
 
     const result = await response.json();
 
-    // Store extracted facts
+    // Store extracted facts locally
     if (result.facts && result.facts.length > 0) {
       for (const fact of result.facts) {
         await storeFact({
@@ -91,7 +269,7 @@ async function handleExtractContext(message) {
       console.log(`[Singularity] Stored ${result.facts.length} facts`);
     }
 
-    return { success: true, factsExtracted: result.facts.length };
+    return { success: true, factsExtracted: result.facts?.length || 0 };
   } catch (error) {
     console.error('[Singularity] Context extraction failed:', error);
 
@@ -136,16 +314,26 @@ function simpleKeywordExtraction(message) {
 // Get relevant context for a query
 async function handleGetRelevantContext(query, platform) {
   try {
+    // Check if authenticated
+    const authenticated = await isAuthenticated();
+    if (!authenticated) {
+      // Fall back to simple search if not logged in
+      console.log('[Singularity] Not authenticated, using fallback search');
+      return await fallbackSearch(query, platform);
+    }
+
     // Try backend first (uses AI for semantic search)
-    const response = await fetch(`${BACKEND_URL}/api/retrieve`, {
+    const backendUrl = await getBackendUrl();
+    const response = await makeAuthenticatedRequest(`${backendUrl}/api/retrieve`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
       body: JSON.stringify({ query, platform, limit: 5 })
     });
 
     if (!response.ok) {
+      if (response.status === 401) {
+        await clearAuthData();
+        return { context: [], needsAuth: true };
+      }
       throw new Error('Backend retrieval failed');
     }
 
@@ -153,39 +341,46 @@ async function handleGetRelevantContext(query, platform) {
     return { context: result.context || [] };
   } catch (error) {
     console.error('[Singularity] Context retrieval failed, using fallback:', error);
-
-    // Fallback: simple keyword search
-    const allFacts = await getAllFacts();
-    const relevantFacts = allFacts
-      .filter(fact => {
-        // Don't return facts from the same platform
-        if (fact.platform === platform) return false;
-
-        // Simple keyword matching
-        const queryWords = query.toLowerCase().split(' ');
-        const factText = fact.text.toLowerCase();
-        return queryWords.some(word => word.length > 3 && factText.includes(word));
-      })
-      .slice(0, 3)
-      .map(fact => fact.text);
-
-    return { context: relevantFacts };
+    return await fallbackSearch(query, platform);
   }
+}
+
+async function fallbackSearch(query, platform) {
+  const allFacts = await getAllFacts();
+  const relevantFacts = allFacts
+    .filter(fact => {
+      // Don't return facts from the same platform
+      if (fact.platform === platform) return false;
+
+      // Simple keyword matching
+      const queryWords = query.toLowerCase().split(' ');
+      const factText = fact.text.toLowerCase();
+      return queryWords.some(word => word.length > 3 && factText.includes(word));
+    })
+    .slice(0, 3)
+    .map(fact => fact.text);
+
+  return { context: relevantFacts };
 }
 
 // Get context statistics
 async function handleGetContextStats() {
   try {
     const count = await getFactCount();
-    const recentFacts = await getRecentFacts(50); // Increased from 10 to 50 for better management
+    const recentFacts = await getRecentFacts(50);
+
+    // Also get auth status
+    const authStatus = await handleGetAuthStatus();
 
     return {
       count,
-      recentFacts
+      recentFacts,
+      authenticated: authStatus.authenticated,
+      email: authStatus.email
     };
   } catch (error) {
     console.error('[Singularity] Failed to get stats:', error);
-    return { count: 0, recentFacts: [] };
+    return { count: 0, recentFacts: [], authenticated: false };
   }
 }
 
@@ -229,23 +424,23 @@ async function handleClearAllContext() {
     await clearAllData();
     console.log('[Singularity] IndexedDB context cleared');
 
-    // Clear backend cache
-    try {
-      const response = await fetch(`${BACKEND_URL}/api/clear`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        }
-      });
+    // Clear backend cache if authenticated
+    const authenticated = await isAuthenticated();
+    if (authenticated) {
+      try {
+        const backendUrl = await getBackendUrl();
+        const response = await makeAuthenticatedRequest(`${backendUrl}/api/clear`, {
+          method: 'POST'
+        });
 
-      if (response.ok) {
-        console.log('[Singularity] Backend cache cleared');
-      } else {
-        console.warn('[Singularity] Failed to clear backend cache');
+        if (response.ok) {
+          console.log('[Singularity] Backend cache cleared');
+        } else {
+          console.warn('[Singularity] Failed to clear backend cache');
+        }
+      } catch (backendError) {
+        console.warn('[Singularity] Backend not available for cache clearing:', backendError);
       }
-    } catch (backendError) {
-      console.warn('[Singularity] Backend not available for cache clearing:', backendError);
-      // Don't fail if backend is offline
     }
 
     return { success: true };
@@ -258,7 +453,8 @@ async function handleClearAllContext() {
 // Check backend health periodically
 setInterval(async () => {
   try {
-    const response = await fetch(`${BACKEND_URL}/health`, {
+    const backendUrl = await getBackendUrl();
+    const response = await fetch(`${backendUrl}/health`, {
       method: 'GET'
     });
     if (response.ok) {
