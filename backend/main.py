@@ -2,7 +2,9 @@ import os
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from app.api.routes import router, init_retrieval_agent
+from app.waitlist.routes import router as waitlist_router
 
 # Load environment variables
 load_dotenv()
@@ -25,6 +27,12 @@ app.add_middleware(
 
 # Include routes
 app.include_router(router)
+app.include_router(waitlist_router)
+
+# Serve static website files
+website_path = os.path.join(os.path.dirname(__file__), "..", "website")
+if os.path.exists(website_path):
+    app.mount("/site", StaticFiles(directory=website_path, html=True), name="website")
 
 
 @app.on_event("startup")
