@@ -3,6 +3,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import router, init_retrieval_agent
+from app.api.auth_routes import router as auth_router
 
 # Load environment variables
 load_dotenv()
@@ -10,14 +11,17 @@ load_dotenv()
 # Create FastAPI app
 app = FastAPI(
     title="Singularity Backend",
-    description="AI context aggregation backend using LlamaIndex and Claude",
-    version="0.1.0"
+    description="AI context aggregation backend with authentication",
+    version="0.2.0"
 )
 
 # Configure CORS for extension communication
+# In production, the extension ID will be known after publishing
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # In production, restrict to specific extension IDs
+    allow_origins=[
+        "*",  # Allow all for now - extension will send proper headers
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -25,28 +29,38 @@ app.add_middleware(
 
 # Include routes
 app.include_router(router)
+app.include_router(auth_router)
 
 
 @app.on_event("startup")
 async def startup_event():
     """Initialize services on startup"""
-    print("Starting Singularity Backend...")
+    print("Starting Singularity Backend v0.2.0...")
 
-    # Get API keys
-    anthropic_key = os.getenv("ANTHROPIC_API_KEY")
-    voyage_key = os.getenv("VOYAGE_API_KEY")
+    # Check required environment variables
+    required_vars = {
+        "ANTHROPIC_API_KEY": os.getenv("ANTHROPIC_API_KEY"),
+        "VOYAGE_API_KEY": os.getenv("VOYAGE_API_KEY"),
+        "SUPABASE_URL": os.getenv("SUPABASE_URL"),
+        "SUPABASE_ANON_KEY": os.getenv("SUPABASE_ANON_KEY"),
+        "SUPABASE_SERVICE_KEY": os.getenv("SUPABASE_SERVICE_KEY"),
+        "SUPABASE_JWT_SECRET": os.getenv("SUPABASE_JWT_SECRET"),
+    }
 
-    if not anthropic_key:
-        print("WARNING: ANTHROPIC_API_KEY not found in environment")
-    if not voyage_key:
-        print("WARNING: VOYAGE_API_KEY not found in environment")
+    missing = [k for k, v in required_vars.items() if not v]
+    if missing:
+        print(f"WARNING: Missing environment variables: {', '.join(missing)}")
+        print("Some features may not work correctly.")
+    else:
+        print("All required environment variables found!")
 
-    # Initialize retrieval agent
+    # Initialize retrieval agent with API keys
+    anthropic_key = required_vars["ANTHROPIC_API_KEY"]
+    voyage_key = required_vars["VOYAGE_API_KEY"]
+
     if anthropic_key and voyage_key:
         init_retrieval_agent(anthropic_key, voyage_key)
         print("Retrieval agent initialized")
-    else:
-        print("WARNING: Cannot initialize retrieval agent without API keys")
 
     print("Backend ready!")
 
@@ -56,15 +70,16 @@ async def root():
     """Root endpoint"""
     return {
         "name": "Singularity Backend",
-        "version": "0.1.0",
-        "status": "running"
+        "version": "0.2.0",
+        "status": "running",
+        "docs": "/docs"
     }
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    host = os.getenv("HOST", "localhost")
+    host = os.getenv("HOST", "0.0.0.0")  # Changed to 0.0.0.0 for cloud deployment
     port = int(os.getenv("PORT", 8000))
 
     print(f"Starting server on {host}:{port}")

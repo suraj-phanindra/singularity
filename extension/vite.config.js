@@ -20,14 +20,26 @@ export default defineConfig({
           console.log('✓ Copied popup.html to dist root');
         }
 
-        // Copy icons if they exist
-        if (existsSync('public/icons')) {
-          mkdirSync('dist/icons', { recursive: true });
-          const icons = ['icon-16.png', 'icon-48.png', 'icon-128.png'];
+        // Copy icons
+        mkdirSync('dist/icons', { recursive: true });
+
+        // Try to copy properly sized icons first
+        const icons = ['icon-16.png', 'icon-48.png', 'icon-128.png'];
+        icons.forEach(icon => {
+          const iconPath = `public/icons/${icon}`;
+          if (existsSync(iconPath)) {
+            copyFileSync(iconPath, `dist/icons/${icon}`);
+          }
+        });
+
+        // Fallback: copy image.png to all sizes if proper icons don't exist
+        const fallbackIcon = 'public/icons/image.png';
+        if (existsSync(fallbackIcon)) {
           icons.forEach(icon => {
-            const iconPath = `public/icons/${icon}`;
-            if (existsSync(iconPath)) {
-              copyFileSync(iconPath, `dist/icons/${icon}`);
+            const destPath = `dist/icons/${icon}`;
+            if (!existsSync(destPath)) {
+              copyFileSync(fallbackIcon, destPath);
+              console.log(`✓ Using fallback icon for ${icon}`);
             }
           });
         }

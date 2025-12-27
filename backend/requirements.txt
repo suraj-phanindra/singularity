@@ -9,3 +9,6 @@ python-dotenv
 pydantic
 httpx
 numpy
+# Auth dependencies
+supabase
+PyJWT

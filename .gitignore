@@ -29,3 +29,15 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Environment files (never commit these)
+.env
+.env.local
+.env.production
+
+# Build outputs
+extension/dist/
+
+# Secrets
+*.pem
+*.key
